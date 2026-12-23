@@ -5,7 +5,9 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - '*.zip'
+      - 'islami-source-ready.zip'
+      - 'hayah-source.zip'
+      - 'islami-source-reviewed.zip'
       - '.github/workflows/build-android.yml'
 
 permissions:
@@ -13,8 +15,9 @@ permissions:
 
 jobs:
   build:
+    name: Build Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -31,51 +34,116 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Find and extract the reviewed project ZIP
+      - name: Set up Gradle dependency cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Find and extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
           ZIP_FILE=''
           for candidate in islami-source-ready.zip hayah-source.zip islami-source-reviewed.zip; do
-            if [ -f "$candidate" ]; then ZIP_FILE="$candidate"; break; fi
+            if [ -f "$candidate" ]; then
+              ZIP_FILE="$candidate"
+              break
+            fi
           done
+
           if [ -z "$ZIP_FILE" ]; then
-            echo 'ERROR: Upload islami-source-ready.zip (recommended) or hayah-source.zip to the repository root.'
-            echo 'Files in repository root:'
+            echo 'ERROR: Project ZIP was not found.'
             ls -la
             exit 1
           fi
+
           echo "Using project archive: $ZIP_FILE"
           mkdir -p app-source
           unzip -q "$ZIP_FILE" -d app-source
+
           APP_PACKAGE="$(find app-source -type f -name package.json -not -path '*/node_modules/*' -print -quit)"
           if [ -z "$APP_PACKAGE" ]; then
-            echo 'ERROR: package.json was not found inside the selected ZIP.'
+            echo 'ERROR: package.json was not found.'
             exit 1
           fi
-          echo "APP_DIR=$(dirname "$APP_PACKAGE")" >> "$GITHUB_ENV"
+
+          APP_DIR="$(dirname "$APP_PACKAGE")"
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $APP_DIR"
 
       - name: Install project dependencies
         working-directory: ${{ env.APP_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
           npm install --no-audit --no-fund --legacy-peer-deps
           npm install --no-save --no-audit --no-fund --legacy-peer-deps @capacitor/cli@^9 @capacitor/android@^9
 
-      - name: Download all bundled Adhan and Salawat MP3 voices
+      - name: Download all Adhan and Salawat MP3 voices
         working-directory: ${{ env.APP_DIR }}
-        run: python3 scripts/download-audio-assets.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          downloaded=0
+          for attempt in 1 2 3; do
+            echo "Audio download attempt $attempt of 3"
+            if python3 scripts/download-audio-assets.py; then
+              downloaded=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo 'Waiting 30 seconds before retry...'
+              sleep 30
+            fi
+          done
+          if [ "$downloaded" -ne 1 ]; then
+            echo 'ERROR: Could not download all required audio files.'
+            exit 1
+          fi
+
+      - name: Verify all 16 bundled MP3 files
+        working-directory: ${{ env.APP_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path.cwd()
+          items = json.loads((root / 'scripts/audio-assets.json').read_text(encoding='utf-8'))
+
+          if len(items) != 16:
+              raise SystemExit(f'Expected 16 audio entries, found {len(items)}')
+
+          for item in items:
+              path = root / 'public' / 'audio' / item['folder'] / f"{item['id']}.mp3"
+
+              if not path.is_file():
+                  raise SystemExit(f'Missing audio file: {path}')
+
+              data = path.read_bytes()[:3]
+              valid = data.startswith(b'ID3') or (
+                  len(data) >= 2 and data[0] == 0xff and (data[1] & 0xe0) == 0xe0
+              )
+
+              if not valid:
+                  raise SystemExit(f'Invalid MP3 file: {path}')
+
+              print(f"OK: {item['folder']}/{item['id']}.mp3")
+
+          print('Verified all 11 Adhan + 5 Salawat MP3 files.')
+          PY
 
       - name: Check TypeScript
         working-directory: ${{ env.APP_DIR }}
         run: npm run lint
 
-      - name: Build web app
+      - name: Build web application
         working-directory: ${{ env.APP_DIR }}
         run: npm run build
 
       - name: Create Android project
         working-directory: ${{ env.APP_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
           cat > capacitor.config.json <<'EOF'
@@ -87,14 +155,58 @@ jobs:
           EOF
           npx cap add android
 
-      - name: Sync Capacitor and build APK
+      - name: Sync Capacitor and build APK with Maven fallback and retries
         working-directory: ${{ env.APP_DIR }}
+        shell: bash
         run: |
           set -euo pipefail
+
+          cat > "$RUNNER_TEMP/islami-maven-fallback.init.gradle" <<'EOF'
+          gradle.beforeProject { project ->
+              project.buildscript.repositories {
+                  maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+                  }
+              }
+              project.repositories {
+                  maven {
+                      name = 'GoogleMavenCentralMirror'
+                      url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+                  }
+              }
+          }
+          EOF
+
           npx cap sync android
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+
+          build_ok=0
+          for attempt in 1 2 3 4; do
+            echo "Gradle APK build attempt $attempt of 4"
+
+            if ./gradlew assembleDebug \
+              --no-daemon \
+              --max-workers=2 \
+              --no-parallel \
+              --init-script "$RUNNER_TEMP/islami-maven-fallback.init.gradle"; then
+              build_ok=1
+              break
+            fi
+
+            if [ "$attempt" -lt 4 ]; then
+              echo 'Waiting 60 seconds before retry...'
+              sleep 60
+            fi
+          done
+
+          if [ "$build_ok" -ne 1 ]; then
+            echo 'ERROR: APK build failed after 4 attempts.'
+            exit 1
+          fi
+
+          test -s app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
